@@ -13,7 +13,7 @@ setup(
     # Library name
     name="HoverFast",
 
-    version="1.0.0",
+    version="2.0.0",
 
     author="Julien Massonnet, Medya Tekes and Petros Liakopoulos",
     author_email="liakopoulos.petros@gmail.com",
