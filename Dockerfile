@@ -15,7 +15,10 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends python3 python3-venv && \
     rm -rf /var/lib/apt/lists/*
 
-ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH UV_HTTP_TIMEOUT=300 UV_LINK_MODE=copy
+# Precompile bytecode at install: containers often run as a non-root --user that cannot write
+# __pycache__, so Python would otherwise recompile every module (and print TensorRT's
+# SyntaxWarnings) on each start.
+ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH UV_HTTP_TIMEOUT=300 UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1
 RUN python3 -m venv /opt/venv && pip install --no-cache-dir uv
 
 WORKDIR /HoverFast

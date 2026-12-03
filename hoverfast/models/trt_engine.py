@@ -20,8 +20,14 @@ different machine:
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import json
+import logging
 import os
+import sys
+import warnings
+from collections.abc import Iterator
 from importlib.util import find_spec
 from typing import Any
 
@@ -40,13 +46,95 @@ _INPUT_CHANNELS = 3
 _INPUT_SIZE = 1024
 
 
+#: Messages that TensorRT / PyTorch print on every run but that need no action for
+#: HoverFast, keyed by the logger that emits them. Only these exact messages are dropped;
+#: anything else those loggers report still comes through.
+_EXPECTED_LOG_MESSAGES = {
+    # Triton is removed from the Docker images; HoverFast does not use it.
+    "torch.utils.flop_counter": ("triton not found",),
+    # PyTorch 2.14 deprecations that torch_tensorrt 2.14 still calls internally.
+    "torch._opaque_base": ("is deprecated",),
+    "torch._library.opaque_object": ("is deprecated",),
+    # modelopt is only needed to compile INT8/FP8-quantized models; HoverFast compiles FP16.
+    "torch_tensorrt.dynamo.conversion.aten_ops_converters": ("Please install modelopt",),
+    # torch.export always records a minimum batch of 1 as 2 ("0/1 specialization");
+    # torch_tensorrt itself calls it "not a user error", and a batch of 1 still runs.
+    "torch_tensorrt.dynamo._compiler": ("0/1 specialization",),
+}
+
+#: (category, message regex) of Python warnings with no action for HoverFast.
+_EXPECTED_WARNINGS = (
+    # Only applies to TensorRT-RTX builds; HoverFast uses regular TensorRT.
+    (UserWarning, r"RuntimeSettings is only honored on TRT-RTX builds"),
+)
+
+
+class _DropMessages(logging.Filter):
+    def __init__(self, fragments: tuple[str, ...]) -> None:
+        super().__init__()
+        self.fragments = fragments
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        return not any(fragment in message for fragment in self.fragments)
+
+
+def _filter_expected_library_messages() -> None:
+    """Install the filters for :data:`_EXPECTED_LOG_MESSAGES` and :data:`_EXPECTED_WARNINGS` (idempotent)."""
+    for name, fragments in _EXPECTED_LOG_MESSAGES.items():
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, _DropMessages) for f in logger.filters):
+            logger.addFilter(_DropMessages(fragments))
+    for category, message in _EXPECTED_WARNINGS:
+        warnings.filterwarnings("ignore", message=message, category=category)
+
+
+@contextlib.contextmanager
+def _output_to_devnull() -> Iterator[None]:
+    """Silence everything written to stdout and stderr, including from C++, inside the block."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = [os.dup(1), os.dup(2)]
+    try:
+        with open(os.devnull, "w") as devnull:
+            os.dup2(devnull.fileno(), 1)
+            os.dup2(devnull.fileno(), 2)
+        yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for fd, saved_fd in zip((1, 2), saved):
+            os.dup2(saved_fd, fd)
+            os.close(saved_fd)
+
+
+def _import_torch_tensorrt() -> Any:
+    """Import ``torch_tensorrt`` without TensorRT's import-time noise.
+
+    Importing ``torch_tensorrt`` loads ``tensorrt.plugin``, which prints "Functionality provided
+    through tensorrt.plugin module is experimental" (to stdout, through TensorRT's logger) and,
+    when its bytecode is not precompiled, nine ``SyntaxWarning``s about ``'\\s'`` in TensorRT's
+    own docstrings. That one module is pre-imported with its output muted; import errors are
+    still raised normally by the ``torch_tensorrt`` import that follows.
+    """
+    _filter_expected_library_messages()
+    if "tensorrt.plugin" not in sys.modules:
+        with _output_to_devnull(), warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            # torch_tensorrt's own import below reports any real problem
+            with contextlib.suppress(Exception):
+                import tensorrt.plugin  # noqa: F401
+    import torch_tensorrt
+
+    return torch_tensorrt
+
+
 def tensorrt_available() -> bool:
     """Return ``True`` when ``torch_tensorrt`` and TensorRT can be imported."""
     if find_spec("torch_tensorrt") is None or find_spec("tensorrt") is None:
         return False
     try:
-        import tensorrt  # noqa: F401
-        import torch_tensorrt  # noqa: F401
+        _import_torch_tensorrt()
     except Exception:
         return False
     return True
@@ -107,10 +195,14 @@ def load_engine(engine_path: str) -> Any:
 
     from .wsi_model import _find_tensorrt_libs
 
+    _filter_expected_library_messages()
     nvinfer_path, trt_runtime_path = _find_tensorrt_libs()
     ctypes.CDLL(nvinfer_path, mode=ctypes.RTLD_GLOBAL)
     torch.ops.load_library(trt_runtime_path)  # type: ignore[no-untyped-call]
-    return torch.jit.load(engine_path)  # type: ignore[no-untyped-call]
+    # Engines are TorchScript files; PyTorch 2.14 flags torch.jit as deprecated but still supports it.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"`torch\.jit\.load` is deprecated", category=FutureWarning)
+        return torch.jit.load(engine_path)  # type: ignore[no-untyped-call]
 
 
 def _compile_dynamic_engine(
@@ -126,7 +218,7 @@ def _compile_dynamic_engine(
     Returns the compiled engine together with the example input used for the
     export (required when serialising the engine).
     """
-    import torch_tensorrt
+    torch_tensorrt = _import_torch_tensorrt()
 
     batch = torch.export.Dim("batch", min=min_batch, max=max_batch)
     example_input = torch.randn(
@@ -185,7 +277,7 @@ def build_engine(
     if opt_batch > max_batch:
         raise ValueError(f"opt_batch ({opt_batch}) must not exceed max_batch ({max_batch}).")
 
-    import torch_tensorrt
+    torch_tensorrt = _import_torch_tensorrt()
 
     model = load_eager_model(model_path, device)
 
@@ -209,7 +301,16 @@ def build_engine(
             )
             torch.cuda.empty_cache()
 
-    torch_tensorrt.save(trt_model, engine_path, inputs=[example_input], output_format="torchscript")
+    # Saving as TorchScript goes through torch.jit.trace/save, which PyTorch 2.14 flags as
+    # deprecated (still supported; moving to the torch.export format is a separate change).
+    # Freeing the compiled engine prints the C++ notice "RuntimeCacheHandle::serialize() invoked
+    # on a non-RTX build" (a TensorRT-RTX only feature), so it is freed here, while
+    # torch_tensorrt's logging is limited to errors, rather than later by the garbage collector.
+    with warnings.catch_warnings(), torch_tensorrt.logging.errors():
+        warnings.filterwarnings("ignore", message=r"`torch\.jit\.\w+` is deprecated", category=FutureWarning)
+        torch_tensorrt.save(trt_model, engine_path, inputs=[example_input], output_format="torchscript")
+        del trt_model
+        gc.collect()
     del example_input
     torch.cuda.empty_cache()
     return engine_path

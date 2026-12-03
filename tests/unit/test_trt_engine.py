@@ -30,6 +30,42 @@ class TestTensorrtAvailable:
             assert trt_engine.tensorrt_available() is False
 
 
+class TestExpectedLibraryMessages:
+    """Known TensorRT/PyTorch noise is dropped; everything else those loggers emit still shows."""
+
+    def test_only_listed_messages_are_dropped(self, caplog):
+        import logging
+
+        trt_engine._filter_expected_library_messages()
+        trt_engine._filter_expected_library_messages()  # idempotent: no duplicate filters
+        logger = logging.getLogger("torch.utils.flop_counter")
+        assert sum(isinstance(f, trt_engine._DropMessages) for f in logger.filters) == 1
+
+        with caplog.at_level(logging.WARNING, logger="torch.utils.flop_counter"):
+            logger.warning("triton not found; flop counting will not work for triton kernels")
+            logger.warning("something else went wrong")
+        assert [r.getMessage() for r in caplog.records] == ["something else went wrong"]
+
+    def test_runtime_settings_warning_is_ignored(self):
+        import warnings
+
+        trt_engine._filter_expected_library_messages()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.warn("RuntimeSettings is only honored on TRT-RTX builds; no effect.", UserWarning, stacklevel=1)
+            warnings.warn("an unrelated user warning", UserWarning, stacklevel=1)
+        assert [str(w.message) for w in caught] == ["an unrelated user warning"]
+
+    def test_output_to_devnull_mutes_fd_level_output(self, capfd):
+        import os
+
+        with trt_engine._output_to_devnull():
+            os.write(1, b"from C++ stdout\n")
+            os.write(2, b"from C++ stderr\n")
+        os.write(1, b"after\n")
+        out, err = capfd.readouterr()
+        assert out == "after\n" and err == ""
+
+
 class TestEnginePathDefault:
     def test_default_engine_name_used_when_none(self, tmp_path, monkeypatch):
         """With no engine_path, resolve_model looks for DEFAULT_ENGINE_NAME in cwd."""
